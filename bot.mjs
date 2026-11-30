@@ -364,37 +364,76 @@ function vtexRows(store, { total, pages }) {
   return [...out.values()];
 }
 
+// Cor, tamanho e pegador escolhidos numa resposta do Product-Variation da Le Creuset
+function sfccAttrs(p) {
+  const pick = (id) => (p?.variationAttributes || []).find((a) => a.id === id)?.values?.find((v) => v.selected)?.value || "";
+  if (!p?.id) return null;
+  return { color: pick("color"), size: pick("size"), knob: pick("knobtype") };
+}
+// "Panela Redonda Signature 16 cm — Azure" (tamanho só se o nome ainda não tiver; pegador só se não for o comum)
+function sfccName(name, a, link = "") {
+  const flat = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const size = a.size && !flat(name).includes(flat(a.size)) ? ` ${a.size}` : "";
+  const knob = a.knob && !/^(a[çc]o )?inox prata$/i.test(a.knob) ? ` (pegador ${a.knob.replace(/^pegador\s*/i, "")})` : "";
+  // sem tamanho na peça: usa o do link (ex.: forma-de-pao-30cm)
+  const slug = !size && !a.size ? decodeURIComponent(link.split("/").slice(-2, -1)[0] || "").match(/-(\d+(?:[.,]\d+)?)\s?(cm|ml|l)(?=-|$)/i) : null;
+  const fromLink = slug && !flat(name).includes(flat(slug[1] + slug[2])) ? ` ${slug[1]} ${slug[2].toLowerCase()}` : "";
+  return `${name}${size || fromLink}${knob}${a.color ? ` — ${a.color}` : ""}`;
+}
+
 async function readSfcc(store) {
   const { body: html } = await get(store.url);
   const out = new Map();
   // Cada vitrine traz um JSON (data-impressiondata) com preço e preço cheio, seguido do link do produto.
   const re = /data-impressiondata="([^"]+)"[\s\S]*?<a href="([^"]+)"/g;
+  const tiles = [];
   for (const m of html.matchAll(re)) {
-    let d;
     try {
-      d = JSON.parse(decodeHtml(m[1]));
-    } catch {
-      continue;
-    }
+      const d = JSON.parse(decodeHtml(m[1]));
+      if (num(d.price) && d.id) tiles.push({ d, link: store.base + decodeHtml(m[2]) });
+    } catch {}
+  }
+  // Duas pegadinhas da vitrine da Le Creuset:
+  // 1) cada peça (SKU, código longo) vem com a cor PADRÃO do produto (ex.: "Vermelho") e sem o tamanho,
+  //    então Panela 16 cm Azure e Panela 24 cm Sage apareciam com o mesmo nome. A cor e o tamanho reais
+  //    vêm da própria peça (Product-Variation), guardados em cache porque não mudam.
+  // 2) o produto "pai" (código curto) mostra um preço de vitrine de um tamanho qualquer: se as peças dele
+  //    também estão na vitrine, ele é repetido e sai da lista.
+  const isSku = (id) => /^\d{10,}$/.test(id);
+  const skus = tiles.filter((t) => isSku(t.d.id));
+  const cache = (store.attrCache ||= {});
+  const todo = [...new Set(skus.map((t) => t.d.id))].filter((id) => !cache[id]).slice(0, 150);
+  await pool(todo, 3, async (id) => {
+    const { body: j } = await get(`${store.variation}?pid=${id}&dwvar_${id}_color=_&quantity=1`, { json: true, tries: 2 });
+    cache[id] = sfccAttrs(j.product) || {}; // {} = sem dados: não pergunta de novo
+  });
+  if (todo.length) console.log(`  ${store.name}: cor/tamanho de ${todo.filter((id) => cache[id]).length} peças novas`);
+  store.dropKeys = [];
+  for (const { d, link } of tiles) {
     const price = num(d.price);
-    if (!price || !d.id) continue;
-    // cada cor é acompanhada separado (ex.: Thyme, Vermelho)
-    const color = /not set/i.test(d.productVariant || "") ? "" : (d.productVariant || "").trim();
-    const key = `${store.id}:${d.id}${color ? ":" + color.toLowerCase() : ""}`;
+    const def = /not set/i.test(d.productVariant || "") ? "" : (d.productVariant || "").trim();
+    const key = `${store.id}:${d.id}${def ? ":" + def.toLowerCase() : ""}`; // chave antiga: mantém o histórico
     if (out.has(key)) continue;
-    const link = store.base + decodeHtml(m[2]);
+    if (!isSku(d.id) && skus.some((t) => t.d.id.startsWith(d.id))) { store.dropKeys.push(key); continue; }
+    const a = isSku(d.id) ? cache[d.id] : null;
+    const base = decodeHtml(d.name);
     out.set(key, {
       key,
       brand: d.brand || store.brand,
-      name: decodeHtml(d.name) + (color ? ` — ${color}` : ""),
-      url: color ? `${link}${link.includes("?") ? "&" : "?"}dwvar_${d.id}_color=${encodeURIComponent(color)}` : link,
+      name: a ? sfccName(base, a.color || a.size ? a : { color: def }, link) : base + (def ? ` — ${def}` : ""),
+      url: a || !def ? link : `${link}${link.includes("?") ? "&" : "?"}dwvar_${d.id}_color=${encodeURIComponent(def)}`,
       image: d.image ? decodeHtml(d.image) : null,
       price,
       listPrice: num(d.listPrice) > price ? num(d.listPrice) : null,
       available: d.productOutOfStock !== true,
+      ...(a ? { variant: d.id, color: a.color } : {}),
     });
   }
   if (out.size === 0) throw new Error("nenhum produto lido");
+  // o site não diz o que difere (ex.: dois Woks sem tamanho): o código da peça entra no nome
+  const byName = {};
+  for (const r of out.values()) (byName[r.name] ||= []).push(r);
+  for (const rs of Object.values(byName)) if (rs.length > 1) for (const r of rs) if (r.variant) r.name += ` (cód. ${r.variant})`;
 
   // A vitrine só mostra a cor padrão. Para as cores anotadas (ex.: Thyme), busca a cor
   // no site e pergunta o preço daquela cor produto por produto (1x por hora: são muitas consultas).
@@ -404,28 +443,44 @@ async function readSfcc(store) {
       const pids = [...new Set([...body.matchAll(/data-impressiondata="([^"]+)"/g)]
         .map((m) => { try { return JSON.parse(decodeHtml(m[1])).id; } catch { return null; } })
         .filter(Boolean))];
-      const rows = await pool(pids, 3, async (pid) => {
+      const c = color.toLowerCase();
+      const row = (p, key) => {
+        const a = sfccAttrs(p);
+        const price = p.price?.sales?.value;
+        if (!a || !price || a.color.toLowerCase() !== c) return null;
+        const list = p.price?.list?.value;
+        return {
+          key, brand: store.brand, name: sfccName(decodeHtml(p.productName), a),
+          url: store.base + p.selectedProductUrl.replace(/&quantity=1$/, ""),
+          image: p.images?.large?.[0]?.url, price, listPrice: list > price ? list : null,
+          available: p.available !== false, variant: p.id, color: a.color,
+        };
+      };
+      const groups = await pool(pids, 3, async (pid) => {
         const { body: j } = await get(
           `${store.variation}?pid=${pid}&dwvar_${pid}_color=${encodeURIComponent(color)}&quantity=1`, { json: true, tries: 2 });
         const p = j.product;
-        const sel = (p?.variationAttributes || []).find((a) => a.id === "color")?.values?.find((v) => v.selected);
-        if (!p || !sel || sel.value.toLowerCase() !== color.toLowerCase()) return null; // não tem essa cor
-        const price = p.price?.sales?.value ?? p.price?.min?.sales?.value;
-        if (!price) return null;
-        const list = p.price?.list?.value;
-        return {
-          key: `${store.id}:${pid}:${color.toLowerCase()}`,
-          brand: store.brand,
-          name: `${decodeHtml(p.productName)} — ${color}`,
-          url: store.base + p.selectedProductUrl.replace(/&quantity=1$/, ""),
-          image: p.images?.large?.[0]?.url,
-          price,
-          listPrice: list > price ? list : null,
-          available: p.available !== false,
-        };
+        if (!p || sfccAttrs(p)?.color?.toLowerCase() !== c) return null; // não tem essa cor
+        // Preço único: é a peça. Preço "de ... até" (vários tamanhos): o menor seria só o "a partir de",
+        // então pergunta cada tamanho separado.
+        if (p.price?.type !== "range") return [row(p, `${store.id}:${pid}:${c}`)];
+        store.dropKeys.push(`${store.id}:${pid}:${c}`); // o antigo, com preço "a partir de"
+        const sizes = (p.variationAttributes || []).find((x) => x.id === "size")?.values?.filter((v) => v.selectable && v.url) || [];
+        const out2 = [];
+        for (const v of sizes) {
+          try {
+            const { body: k } = await get(v.url, { json: true, tries: 2 });
+            if (k.product?.price?.type !== "range") out2.push(row(k.product, `${store.id}:${k.product.id}:${c}`));
+          } catch {}
+          await sleep(400);
+        }
+        return out2;
       });
-      for (const r of rows.filter(Boolean)) out.set(r.key, r);
-      console.log(`  ${store.name}: ${rows.filter(Boolean).length} peças na cor ${color}`);
+      const rows = groups.flat().filter(Boolean)
+        // a mesma peça já veio da vitrine com o nome certo: não repete
+        .filter((r) => ![...out.values()].some((o) => o.variant === r.variant && o.color?.toLowerCase() === c));
+      for (const r of rows) out.set(r.key, r);
+      console.log(`  ${store.name}: ${rows.length} peças na cor ${color}`);
     } catch (e) {
       console.log(`  ${store.name}: falha ao buscar cor ${color}: ${e.message}`);
     }
@@ -784,7 +839,12 @@ function exportCatalog(state, nowDay, file) {
     l: s.name, c: state.coupons[s.id].codes.map((k) => k.code), t: state.coupons[s.id].codes.map((k) => k.text.slice(0, 120)),
     x: state.coupons[s.id].pix || "",
   }));
-  const promos = (state.promos || []).filter((x) => (STORES.some((s) => s.id === x.s) || !x.s) && !REMOVED_BRANDS.test(x.b || ""));
+  // promoções: nome/link do registro atual (corrige nomes antigos, ex.: Le Creuset sem tamanho) e sem repetidas
+  const pseen = new Set();
+  const promos = (state.promos || [])
+    .filter((x) => (STORES.some((s) => s.id === x.s) || !x.s) && !REMOVED_BRANDS.test(x.b || ""))
+    .map((x) => { const it = x.k && state.items[x.k]; return it?.n ? { ...x, n: it.n, u: it.u || x.u } : x; })
+    .filter((x) => { const k = `${x.k || x.u}|${x.p}`; if (pseen.has(k)) return false; pseen.add(k); return true; });
   const voos = exportFlights(state, nowDay);
   fs.writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), items, cupons, promos, voos, voosOn: flightsEnabled() }));
   console.log(`Catálogo do site: ${items.length} produtos, ${promos.length} promoções, ${voos.length} rotas de avião em ${file}`);
@@ -1097,7 +1157,13 @@ async function main() {
 
     const t0 = Date.now();
     try {
+      if (store.type === "sfcc") store.attrCache = (state.attrCache ||= {})[store.id] ||= {};
       const rows = await READERS[store.type](store);
+      // registros repetidos/errados que o leitor mandou tirar (ex.: "produto pai" da Le Creuset)
+      for (const k of store.dropKeys || []) {
+        delete state.items[k];
+        state.promos = (state.promos || []).filter((x) => x.k !== k);
+      }
       state.lastRead[store.id] = Date.now();
       if (store.runColors) state.lastRead[`${store.id}:cores`] = Date.now();
       for (const row of rows) {
