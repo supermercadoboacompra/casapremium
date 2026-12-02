@@ -115,6 +115,7 @@ const BRANDS = [
   "Demeyere", "Victorinox", "Global", "Villeroy & Boch", "Rosenthal", "Porto Brasil", "Braun",
   "Liebherr", "Fisher & Paykel", "Bosch", "Samsung Bespoke", "Electrolux",
   "Kacyumara", "Nachtmann", "Bohemia", "Joseph Joseph", "Brabantia", "OXO", "Simplehuman",
+  "Christofle", // pedido do usuário 02/12/2026
 ];
 
 // Marcas grandes demais: só a categoria que interessa (sem furadeira Bosch, mochila Victorinox, cerveja Bohemia...)
