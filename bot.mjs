@@ -96,6 +96,8 @@ const STORES = [
   { id: "attuale", name: "Attuale", type: "tray", host: "https://www.attuale.com.br", heavy: true },
   { id: "leledacuca", name: "Lelé da Cuca", type: "tray", host: "https://www.leledacuca.com.br", heavy: true },
   { id: "bordadoingles", name: "Bordado Inglês", type: "tray", host: "https://www.bordadoingles.com.br", heavy: true },
+  // Christofle (02/12/2026): Holy Home Store (Tray). Casa Affonso testada: verificação anti-robô (Cloudflare), fora
+  { id: "holyhome", name: "Holy Home Store", type: "tray", host: "https://www.holyhomestore.com.br", heavy: true },
   { id: "amare", name: "Amare Presentes", type: "shopify", host: "https://amarepresenteshome.com.br", heavy: true },
   ...["Buddemeyer", "Trussardi", "Altenburg", "Kacyumara"].map((b) => ({
     id: `casabergan-${b.toLowerCase()}`, name: "Casa Bergan", type: "wake", brand: b, multi: true, heavy: true,
